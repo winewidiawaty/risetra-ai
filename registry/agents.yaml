@@ -1,0 +1,15 @@
+- id: literature_scout
+  name: Literature Scout
+  capabilities: [search, deduplicate]
+- id: citation_auditor
+  name: Citation Auditor
+  capabilities: [verify_doi, match_metadata]
+- id: deep_reader
+  name: Deep Reader
+  capabilities: [extract_methods, extract_findings]
+- id: review_writer
+  name: Review Writer
+  capabilities: [synthesize, cite]
+- id: gap_finder
+  name: Gap Finder
+  capabilities: [compare, identify_gaps]
