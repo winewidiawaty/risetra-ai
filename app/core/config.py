@@ -15,7 +15,11 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
     )
     gemini_api_key: SecretStr | None = None
-    gemini_model: str = Field(default="gemini-2.5-flash", pattern=r"^[a-zA-Z0-9._-]+$")
+    gemini_base_url: str | None = Field(default=None, pattern=r"^https?://[^\s]+$")
+    gemini_model: str = Field(default="gemini-2.5-flash", pattern=r"^[a-zA-Z0-9._:/-]+$")
+    gemini_fallback_model: str | None = Field(
+        default=None, pattern=r"^[a-zA-Z0-9._:/-]+$"
+    )
     gemini_read_timeout: float = Field(default=50, ge=10, le=90)
     openalex_api_key: SecretStr | None = None
     database_path: Path = Path("data/risetra.sqlite3")
@@ -25,7 +29,9 @@ class Settings(BaseSettings):
     @property
     def gemini_agent_timeout(self) -> float:
         # Allow up to two attempts, with connection overhead and retry delay.
-        return 2 * (self.gemini_read_timeout + 10) + 5
+        base = 2 * (self.gemini_read_timeout + 10) + 5
+        # OpenAI-compatible streaming models (e.g. reasoning) use idle read timeouts.
+        return max(240.0, base) if self.gemini_base_url else base
 
     @property
     def db_file(self) -> Path:

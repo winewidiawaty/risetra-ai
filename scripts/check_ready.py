@@ -15,19 +15,26 @@ URLS = {
 
 
 def probe(client: httpx.Client, name: str, settings: Settings) -> str:
+    url = URLS[name]
     headers = {}
     params = None
+    openai_compat = False
     if name == "Gemini":
         if not settings.gemini_api_key:
             return "DILEWATI (tanpa kunci)"
-        headers["x-goog-api-key"] = settings.gemini_api_key.get_secret_value()
+        if settings.gemini_base_url:
+            openai_compat = True
+            url = f"{settings.gemini_base_url.rstrip('/')}/models"
+            headers["Authorization"] = f"Bearer {settings.gemini_api_key.get_secret_value()}"
+        else:
+            headers["x-goog-api-key"] = settings.gemini_api_key.get_secret_value()
     if name == "OpenAlex" and settings.openalex_api_key:
         params = {
             "per_page": 1,
             "api_key": settings.openalex_api_key.get_secret_value(),
         }
     try:
-        response = client.get(URLS[name], headers=headers, params=params)
+        response = client.get(url, headers=headers, params=params)
         if response.status_code != 200:
             return f"GAGAL (HTTP {response.status_code})"
         if name == "arXiv":
@@ -39,6 +46,8 @@ def probe(client: httpx.Client, name: str, settings: Settings) -> str:
             )
         elif name == "Crossref":
             valid = response.json()["message"]["DOI"].lower() == "10.1038/nature12373"
+        elif openai_compat:
+            valid = bool(response.json().get("data"))
         else:
             valid = bool(response.json()["models" if name == "Gemini" else "results"])
         return "OK" if valid else "GAGAL (hasil kosong)"

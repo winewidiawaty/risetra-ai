@@ -25,22 +25,57 @@ class Job:
     events: list = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     agents: dict = field(default_factory=dict)
+    notes: dict = field(default_factory=dict)
+    usage: dict = field(default_factory=dict)
+    revision: int = 0
     worker: asyncio.Task | None = None
     cancelled: bool = False
     finished: bool = False
 
     def emit(self, event):
+        self.revision += 1
+        if event["kind"] == "note":
+            self.notes[event["agent"]] = event["message"]
+            self.changed.set()
+            return
+        if event["kind"] == "usage":
+            agent = event["agent"]
+            prev = self.usage.get(
+                agent,
+                {
+                    "model": event["model"],
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "seconds": 0.0,
+                    "calls": 0,
+                },
+            )
+            self.usage[agent] = {
+                "model": event["model"],
+                "prompt_tokens": prev["prompt_tokens"] + event["prompt_tokens"],
+                "completion_tokens": prev["completion_tokens"] + event["completion_tokens"],
+                "total_tokens": prev["total_tokens"] + event["total_tokens"],
+                "seconds": round(prev["seconds"] + event["seconds"], 2),
+                "calls": prev["calls"] + 1,
+            }
+            self.changed.set()
+            return
         if event["kind"] == "plan":
             self.agents = {
                 agent: "waiting" for batch in event["batches"] for agent in batch
             }
         if event["kind"] == "agent":
             self.agents[event["agent"]] = event["state"]
+            if event["state"] != "running":
+                self.notes.pop(event["agent"], None)
         if event["kind"] == "retry":
             for name in event["agents"]:
                 self.agents[name] = "retrying"
+                self.notes.pop(name, None)
         if event["kind"] == "end":
             self.finished = True
+            self.notes.clear()
             for name, state in self.agents.items():
                 if state in {"running", "waiting", "retrying"}:
                     self.agents[name] = "cancelled" if self.cancelled else "skipped"
@@ -61,9 +96,22 @@ class Jobs:
     def __init__(self, supervisor, store):
         self.supervisor = supervisor
         self.history = History(store)
+        self.supervisor.restore_sources = self._restore_sources
         self.slots = asyncio.Semaphore(3)
         self.active = {}
         self.runners = set()
+
+    def _restore_sources(self, sid, execution):
+        from app.schemas.agent import SourceRef
+
+        raw = self.history.latest_sources(sid, execution)
+        out = []
+        for item in raw:
+            try:
+                out.append(SourceRef.model_validate(item))
+            except Exception:
+                continue
+        return tuple(out)
 
     def reserve(self, sid):
         if sid in self.active:
@@ -130,7 +178,10 @@ class Jobs:
                 result = {"status": "cancelled"}
             job.emit({"kind": "end", "status": result["status"]})
             result.update(
-                job_id=str(job.id), execution=t.execution, activity=job.events
+                job_id=str(job.id),
+                execution=t.execution,
+                activity=job.events,
+                usage=job.usage,
             )
             # Simpan daftar sumber gabungan satu kali saja.
             for entry in result.get("results", {}).values():

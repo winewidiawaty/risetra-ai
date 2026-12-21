@@ -7,6 +7,9 @@ Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{1,63}$")
 Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
 ]
+Message = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)
+]
 
 
 class Contract(BaseModel):
@@ -27,6 +30,10 @@ class SourceRef(Contract):
     pages: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
     evidence: tuple[str, ...] = ()
     analysis: str = ""
+    cited_by: int | None = None
+    venue: str = ""
+    audit_note: str = ""
+    retracted: bool = False
     title: Text
     doi: str | None = None
     url: HttpUrl | None = None
@@ -50,7 +57,7 @@ class AgentResponse(Contract):
     trace_id: UUID
     agent_id: Identifier
     status: Literal["completed", "partial", "failed"]
-    message: Text
+    message: Message
     sources: tuple[SourceRef, ...] = ()
 
 

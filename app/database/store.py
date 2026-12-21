@@ -12,6 +12,7 @@ from sqlalchemy import (
     Table,
     create_engine,
     delete,
+    event,
     func,
     insert,
     select,
@@ -43,6 +44,14 @@ class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.engine = create_engine(URL.create("sqlite", database=str(path)))
+
+        @event.listens_for(self.engine, "connect")
+        def _sqlite_pragmas(dbapi_conn, _):
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.close()
+
         metadata.create_all(self.engine)
 
     def ping(self):
@@ -132,6 +141,33 @@ class History:
                 .mappings()
                 .first()
             )
+
+    def delete(self, sid, jid):
+        with self.engine.begin() as conn:
+            conn.execute(
+                delete(research).where(
+                    research.c.id == str(jid), research.c.sid == str(sid)
+                )
+            )
+
+    def latest_sources(self, sid, execution):
+        c = research.c
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(c.result)
+                .where(
+                    c.sid == str(sid),
+                    c.execution == execution,
+                    c.status.in_(("completed", "partial")),
+                )
+                .order_by(c.created.desc(), c.id.desc())
+                .limit(10)
+            ).scalars()
+            for result in rows:
+                papers = (result or {}).get("papers") or []
+                if papers:
+                    return papers
+        return []
 
     def clear(self, sid):
         with self.engine.begin() as conn:

@@ -30,3 +30,22 @@ def test_library_comparison_does_not_invoke_writer():
     intent = route("Periksa DOI dan bandingkan metode 2 paper dari Pustaka.")
     assert plan(intent, False, True) == [[AUDIT, READ]]
     assert WRITE in route("Buat tinjauan pustaka")
+
+
+def test_history_delete_removes_only_matching_session_row(tmp_path):
+    from app.database.store import History
+    from app.orchestrator.planner import Task
+
+    store = Store(tmp_path / "db.sqlite")
+    history = History(store)
+    sid1, sid2 = uuid4(), uuid4()
+    j1, j2 = uuid4(), uuid4()
+    history.begin(j1, Task(session_id=sid1, instruction="Run 1"))
+    history.begin(j2, Task(session_id=sid2, instruction="Run 2"))
+    # Deleting with wrong session ID must not remove j2.
+    history.delete(sid1, j2)
+    assert len(history.list(sid2)) == 1
+    history.delete(sid1, j1)
+    assert history.list(sid1) == []
+    assert len(history.list(sid2)) == 1
+    store.engine.dispose()

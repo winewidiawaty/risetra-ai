@@ -28,7 +28,7 @@ Agent = Literal[
 class Task(Contract):
     _library_sources: tuple[SourceRef, ...] = PrivateAttr(default=())
     topic: str = Field(default="", max_length=300)
-    limit: int | None = Field(default=None, ge=1, le=10)
+    limit: int | None = Field(default=None, ge=1, le=20)
     document_ids: tuple[UUID, ...] = Field(default=(), max_length=5)
     doi: str | None = Field(
         default=None, pattern=r"^10\.\d{4,9}/[^\s]+$", max_length=250
@@ -111,8 +111,15 @@ async def classify(task, settings):
         },
     }
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
-            response = await gemini_call(client, settings.gemini_model, key, body)
+        timeout = httpx.Timeout(10.0, read=settings.gemini_read_timeout)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            response = await gemini_call(
+                client,
+                settings.gemini_model,
+                key,
+                body,
+                base_url=settings.gemini_base_url,
+            )
         if response.status_code != 200:
             return [], gemini_http_message(response.status_code)
         targets = TypeAdapter(list[Agent]).validate_python(gemini_json(response))

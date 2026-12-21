@@ -52,7 +52,7 @@ body.body--light,body.body--dark,body{background:var(--bg);color:var(--text);fon
 .trio .agent{gap:12px;padding:24px}.readable{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75}.paper{margin-top:12px}
 .q-field__native,.q-field__input,.q-field__marginal,.q-field__label,.q-field__append,.q-checkbox,.q-toggle{color:var(--text)!important}.q-field__native::placeholder{color:var(--muted)!important;opacity:1!important}.q-field--outlined .q-field__control:before{border-color:var(--line)!important}.q-field--outlined .q-field__control{border-radius:10px!important}
 .q-card,.q-menu{background:var(--card)!important;color:var(--text)!important}.q-item.q-manual-focusable--focused{background:var(--tint)}
-.q-menu{border-radius:12px!important;border:1px solid var(--line)}.modal{width:min(94vw,570px);padding:24px}.modal .q-uploader{width:100%}
+.q-menu{border-radius:12px!important;border:1px solid var(--line)}.modal{width:min(94vw,680px);padding:24px}.modal .q-uploader{width:100%}
 .nicegui-content .q-field{min-width:0;width:100%}.q-expansion-item .q-item{padding:5px 0}
 @media(min-width:901px){.collapsed .sidebar{transform:translateX(-100%)}.collapsed .top,.collapsed .body{margin-left:0}.shade{display:none}}
 @media(max-width:1140px){:root{--nav:215px}.agent{padding:14px 11px}.cards{gap:9px}.hero{padding:26px}.columns{grid-template-columns:minmax(0,1fr) 316px}.tools{gap:7px}.columns .panel{padding:15px}.tools button{font-size:13px;padding:9px}}
@@ -63,3 +63,4 @@ body.body--light,body.body--dark,body{background:var(--bg);color:var(--text);fon
 [data-theme=dark] .moving{background:radial-gradient(ellipse,#34205e66,transparent 72%)}
 [data-theme=dark] .moving canvas{filter:drop-shadow(0 0 5px #7765f589) brightness(1.25)}
 @media(min-width:901px){.columns>.panel{position:sticky;top:88px}}
+.prose-md{display:block;white-space:normal}.prose-md p{margin:0 0 10px}.prose-md p:last-child{margin-bottom:0}.prose-md h1,.prose-md h2,.prose-md h3,.prose-md h4{margin:14px 0 6px;font-weight:700;line-height:1.35}.prose-md ul,.prose-md ol{margin:6px 0 10px 20px;padding:0}.prose-md li{margin:4px 0}.prose-md table{width:100%;border-collapse:collapse;display:block;overflow-x:auto;margin:10px 0;font-size:13px}.prose-md th,.prose-md td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}.prose-md th{background:var(--wash);font-weight:650}.prose-md code{background:var(--wash);padding:2px 5px;border-radius:5px;font-size:12.5px}

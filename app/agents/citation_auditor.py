@@ -23,9 +23,15 @@ class CitationAuditor(BaseAgent):
             sum(p.verification == v for p in rows)
             for v in ("metadata_match", "doi_found", "mismatch", "unchecked")
         ]
-        return reply(
-            req,
+        summary = (
             "Metadata cocok %d · DOI ditemukan %d · berbeda %d · belum terverifikasi %d"
-            % tuple(counts),
-            rows,
+            % tuple(counts)
         )
+        notes = [
+            f"[{i}] {p.title[:80]} — {p.audit_note}"
+            for i, p in enumerate(rows, 1)
+            if p.retracted or p.verification in ("mismatch", "unchecked") and p.audit_note
+        ]
+        if notes:
+            summary += "\n\nCatatan pemeriksaan:\n" + "\n".join(notes)
+        return reply(req, summary, rows)

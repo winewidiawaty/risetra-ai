@@ -8,6 +8,7 @@ from app.orchestrator.runtime import (
     gemini_call,
     gemini_http_message,
     gemini_json,
+    unwrap_list,
 )
 
 
@@ -39,10 +40,18 @@ async def generate(settings, prompt, data, schema):
     try:
         timeout = httpx.Timeout(10.0, read=settings.gemini_read_timeout)
         async with httpx.AsyncClient(timeout=timeout) as c:
-            r = await gemini_call(c, settings.gemini_model, key, body)
+            r = await gemini_call(
+                c,
+                settings.gemini_model,
+                key,
+                body,
+                base_url=settings.gemini_base_url,
+                retry_429=True,
+                fallback_model=settings.gemini_fallback_model,
+            )
             if r.status_code != 200:
                 raise AIError(gemini_http_message(r.status_code))
-            rows = gemini_json(r)
+            rows = unwrap_list(gemini_json(r))
             if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
                 raise AIError(
                     "Struktur jawaban Gemini tidak sesuai dengan format agen."
@@ -52,7 +61,7 @@ async def generate(settings, prompt, data, schema):
         raise AIError(str(exc)) from None
     except httpx.TimeoutException:
         raise AIError(
-            f"Gemini melewati batas waktu (batas baca {settings.gemini_read_timeout:g} detik). Coba ulang atau periksa ketersediaan model."
+            f"Model tidak mengirim data selama {settings.gemini_read_timeout:g} detik. Coba ulang atau periksa ketersediaan model."
         ) from None
     except httpx.HTTPError:
         raise AIError("Koneksi ke Gemini gagal.") from None

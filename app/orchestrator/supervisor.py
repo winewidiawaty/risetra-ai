@@ -21,7 +21,7 @@ from app.orchestrator.planner import (
     route,
 )
 from app.orchestrator.registry import AgentRegistry
-from app.orchestrator.runtime import Memo, cache_scope, emit
+from app.orchestrator.runtime import Memo, cache_scope, current_agent, emit
 from app.schemas.agent import AgentRequest, AgentResponse, SourceRef
 from app.tools.documents import Documents, from_arxiv
 
@@ -52,6 +52,7 @@ class Supervisor:
         self.memory = {}
         self.memo = Memo()
         self.active = set()
+        self.restore_sources = None
         graph = StateGraph(State)
         graph.add_node("planner", self.prepare)
         graph.add_node("executor", self.execute)
@@ -102,11 +103,12 @@ class Supervisor:
                 }
             )
             emit("agent", agent=name, state="running")
+            agent_token = current_agent.set(name)
             try:
                 uses_gemini = (
                     s["execution"] == "live"
                     and task.get().use_gemini
-                    and name in (READ, WRITE, GAP)
+                    and name in (SCOUT, READ, WRITE, GAP)
                 )
                 result = (
                     await registry.execute(
@@ -122,6 +124,8 @@ class Supervisor:
                     status="failed",
                     message="Eksekusi gagal atau melewati batas waktu.",
                 )
+            finally:
+                current_agent.reset(agent_token)
 
             emit("agent", agent=name, state=result.status)
             return result
@@ -217,6 +221,8 @@ class Supervisor:
         self.memory = {k: v for k, v in self.memory.items() if v[0] > now}
         sources = self.memory.get(key, (0, ()))[1] if t.follow_up else ()
         prior = self.memory[key][2] if t.follow_up and key in self.memory else ()
+        if t.follow_up and not sources and self.restore_sources:
+            sources = self.restore_sources(t.session_id, t.execution)
         arxiv = re.search(
             r"https://arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)", t.instruction
         )
@@ -257,6 +263,8 @@ class Supervisor:
                 targets, base["notice"] = await classify(t, self.settings)
             base["router"] = "gemini" if targets else "local"
             targets = targets or route(t.instruction)
+            if base["router"] == "local" and targets and base["notice"]:
+                base["notice"] = f"Dialihkan ke router lokal ({base['notice']})."
         if (
             t.mode == "auto"
             and sources

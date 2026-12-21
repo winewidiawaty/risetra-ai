@@ -117,6 +117,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ready": sum(registry.ready(key) for key in registry.manifests),
         }
 
+    @app.get("/status", summary="Status diagnostik sistem dan konfigurasi AI non-rahasia")
+    def status():
+        return {
+            "active_jobs": len(app.state.jobs.active),
+            "max_jobs": 12,
+            "max_parallel": 3,
+            "ai_provider": "openai_compatible" if settings.gemini_base_url else "gemini_native",
+            "ai_model": settings.gemini_model,
+            "fallback_model": settings.gemini_fallback_model,
+            "ai_key_configured": bool(settings.gemini_api_key),
+            "read_idle_timeout": settings.gemini_read_timeout,
+            "agent_timeout": settings.gemini_agent_timeout,
+        }
+
     @app.get("/agents")
     def agents():
         return [

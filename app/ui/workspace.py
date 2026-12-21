@@ -1,18 +1,24 @@
+import asyncio
+import html
 import json
+import re
 from functools import partial
 from time import monotonic
 from uuid import UUID, uuid4
 
+import httpx
+import markdown2
 from fastapi import HTTPException
 from fastapi.staticfiles import StaticFiles
 from nicegui import ui
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from app.database.store import Library
 from app.orchestrator.planner import AGENTS, SCOUT, Task
-from app.report import markdown
+from app.report import apa, bibtex, csv_matrix, ieee, markdown
 from app.schemas.agent import SourceRef
 from app.ui.visual import ASSETS, icon, logo, wave
+from scripts.check_ready import probe
 
 PAGES = {
     "dashboard": ("house", "Dashboard"),
@@ -37,8 +43,8 @@ HELP = [
     "Cari publikasi di OpenAlex, Crossref dan arXiv. Masukkan topik dan rentang tahun.",
     "Periksa DOI melalui Crossref. Masukkan DOI atau gunakan hasil sebelumnya.",
     "Pilih PDF teks, tautan arXiv, atau sumber terbaru untuk menemukan cuplikan metode dan hasil.",
-    "Susun tinjauan dengan Gemini dari sumber yang telah diperiksa dan dibaca.",
-    "Bandingkan setidaknya dua DOI terverifikasi dengan bukti teks menggunakan Gemini.",
+    "Susun tinjauan dengan Model AI dari sumber yang telah diperiksa dan dibaca.",
+    "Bandingkan minimal dua sumber terverifikasi (DOI atau arXiv) menggunakan Model AI.",
 ]
 EXAMPLES = [
     "Cari 5 paper tentang machine learning, cek DOI dan bandingkan metode.",
@@ -72,6 +78,20 @@ VER = {
     "mismatch": "Metadata berbeda",
     "unchecked": "Belum diverifikasi",
 }
+
+
+def render_md(value):
+    safe = html.escape(str(value or ""), quote=False)
+    safe = re.sub(r"(?m)^(&gt;)", ">", safe)
+    rendered = markdown2.markdown(
+        safe, extras=["tables", "fenced-code-blocks", "break-on-newline"]
+    )
+    return re.sub(
+        r"""(href|src)=["']\s*(?:javascript|data|vbscript):[^"']*["']""",
+        r'\1="#"',
+        rendered,
+        flags=re.IGNORECASE,
+    )
 
 
 def box(cls=""):
@@ -137,22 +157,42 @@ class Workspace:
         self.query = ""
         self.year = ""
         self.filter = "Semua"
+        self.history_query = ""
+        self.library_query = ""
         self.limit = 5
         self.name = "Peneliti"
         self.dark = True
         self.watch = None
         self.source = "Semua sumber"
+        self.sort = "Relevansi"
         self.thread = []
         self.selected = set()
         self.elapsed = None
+        self.conn_status = ""
+        self.projects = []
 
     async def init(self):
         values = await ui.run_javascript(
-            """return [sessionStorage.risetra ||= crypto.randomUUID(),localStorage.risetraTheme||'dark',localStorage.risetraName||'Peneliti',location.hash.slice(1)]"""
+            """const sid = localStorage.risetraSession || sessionStorage.risetra || crypto.randomUUID();
+localStorage.risetraSession = sid;
+sessionStorage.risetra = sid;
+let projects = [];
+try { projects = JSON.parse(localStorage.risetraProjects || '[]'); } catch { projects = []; }
+if (!projects.some(p => p.id === sid)) {
+  projects.unshift({id: sid, name: 'Proyek Utama'});
+  localStorage.risetraProjects = JSON.stringify(projects);
+}
+return [sid, localStorage.risetraTheme||'dark', localStorage.risetraName||'Peneliti', location.hash.slice(1), localStorage.risetraUseAI ?? null, projects];"""
         )
         self.sid = UUID(values[0])
         self.dark = values[1] != "light"
         self.name = values[2][:40].strip() or "Peneliti"
+        has_env_key = bool(self.jobs.supervisor.settings.gemini_api_key)
+        self.use_ai = (
+            values[4] == "1" if values[4] is not None else has_env_key
+        )
+        self.projects = values[5] if isinstance(values[5], list) else []
+        self.conn_status = ""
         self.bookmarks = Library(self.jobs.history.engine, self.sid)
         self.page = values[3] if values[3] in PAGES else "dashboard"
         self.theme()
@@ -273,7 +313,7 @@ class Workspace:
             and self.page in ("monitor", "orchestrator")
         ):
             self.elapsed.set_text(self.duration(monotonic() - job.started))
-        sig = (job.id, len(job.events)) if job else None
+        sig = (job.id, job.revision) if job else None
         if sig == self.watch:
             return
         self.watch = sig
@@ -299,6 +339,38 @@ class Workspace:
                 text("Selamat datang, " + self.name.split()[0])
             text("Apa yang ingin kamu teliti?", "headline")
             self.composer(True)
+            with box("line wrap"):
+                for label, tpl, mode in [
+                    (
+                        "Ide judul tesis S2",
+                        "Cari 8 paper terbaru tentang <topik>, analisis celah riset dan rekomendasikan judul tesis S2",
+                        "full",
+                    ),
+                    (
+                        "Tinjauan pustaka + tabel",
+                        "Cari 8 paper tentang <topik>, verifikasi DOI dan buat tinjauan pustaka dengan tabel perbandingan",
+                        "full",
+                    ),
+                    (
+                        "Analisis research gap",
+                        "Cari 8 paper tentang <topik>, bandingkan metode dan temukan celah risetnya",
+                        "full",
+                    ),
+                    (
+                        "Cek DOI",
+                        "Periksa DOI 10.1038/nature12373",
+                        "auto",
+                    ),
+                ]:
+
+                    def use_template(prompt_text=tpl, target_mode=mode):
+                        self.prompt = prompt_text
+                        self.mode = target_mode
+                        self.execution = "live"
+                        self.follow = False
+                        self.go("orchestrator")
+
+                    button(label, use_template, "sparkles", "outline")
         section("Agen AI", "Lihat semua", partial(self.go, "agents"))
         with box("cards"):
             for i in range(5):
@@ -484,6 +556,7 @@ class Workspace:
                 .props("borderless dense rows=2 maxlength=4000")
             )
             entry.on("keydown.ctrl.enter", self.submit)
+            entry.on("keydown.meta.enter", self.submit)
             for uid, name in self.files.items():
                 button(
                     short(name, 30), partial(self.remove, uid), "x", "tag", after=True
@@ -518,8 +591,10 @@ class Workspace:
                     self, "follow"
                 ).props("dense").classes("tiny")
         if not home:
+            cfg = self.jobs.supervisor.settings
+            label = f"AI aktif · {cfg.gemini_model}" if self.use_ai else "Atur Model AI"
             button(
-                "Gemini aktif" if self.use_ai else "Atur Gemini untuk sintesis",
+                label,
                 partial(self.go, "settings"),
                 "key-round",
                 "link",
@@ -622,13 +697,17 @@ class Workspace:
                         text(EXEC[row["execution"]], "tag")
                     if row["result"]:
                         self.results(row)
+                    elif row["status"] == "pending":
+                        with box("panel line"):
+                            icon("loader-circle", "spinning bright")
+                            with box("grow"):
+                                text("Sub-agen sedang bekerja…", "strong")
+                                text(
+                                    "Pantau progres berpikir dan menulis di panel kanan atau tab Monitor Agen.",
+                                    "tiny muted",
+                                )
                     else:
-                        text(
-                            "Menyiapkan hasil…"
-                            if row["status"] == "pending"
-                            else "Proses terputus.",
-                            "muted",
-                        )
+                        text("Proses terputus.", "danger")
                 self.composer()
             self.panel()
 
@@ -675,7 +754,8 @@ class Workspace:
                     badge(AGENTS.index(name))
                     with box("grow"):
                         text(NAMES[name], "strong")
-                        text(STATUS.get(status, status), "tiny muted")
+                        note = job.notes.get(name) if job else None
+                        text(note or STATUS.get(status, status), "tiny muted")
                     ic, cls = {
                         "completed": ("circle-check", "success"),
                         "running": ("loader-circle", "spinning bright"),
@@ -715,6 +795,7 @@ class Workspace:
                         "cache": "Menggunakan cache",
                         "recovery": "Menyambung kembali",
                         "retry": "Mengulang langkah",
+                        "progress": event.get("message", "Memproses"),
                     }.get(kind, STATUS.get(event.get("state"), kind))
                     text(f"{label} · {detail}", "muted")
 
@@ -728,7 +809,8 @@ class Workspace:
     def results(self, row):
         d = row["result"]
         if d.get("notice"):
-            text(d["notice"], "danger")
+            cls = "tiny muted" if d.get("status") == "completed" else "danger"
+            text(d["notice"], cls)
         if d["status"] == "needs_context":
             text("Belum ada sumber terbaru. Jalankan pencarian dahulu.", "muted")
         if d["status"] == "clarify":
@@ -736,49 +818,198 @@ class Workspace:
         if d["status"] == "planned":
             for i, b in enumerate(d.get("plan", []), 1):
                 text(f"{i}. " + " + ".join(NAMES[a] for a in b), "panel")
+        usage = d.get("usage") or {}
         for key, r in d.get("results", {}).items():
-            with box("stack"):
-                text(
-                    NAMES[key],
-                    "strong" + (" danger" if r["status"] == "failed" else ""),
-                )
-                text(r["message"], "readable")
+            status = r["status"]
+            tag_cls = (
+                "tag success"
+                if status == "completed"
+                else "tag danger"
+                if status == "failed"
+                else "tag"
+            )
+            with box("panel stack"):
+                with box("between wrap"):
+                    with box("line"):
+                        badge(AGENTS.index(key)) if key in AGENTS else icon("bot", "bright")
+                        text(NAMES[key], "big")
+                        text(STATUS.get(status, status), tag_cls)
+                        if key in usage:
+                            u = usage[key]
+                            u_label = f"{u.get('seconds', 0)} dtk"
+                            if u.get("total_tokens"):
+                                u_label = f"{u['total_tokens']:,} token · {u_label}"
+                            text(u_label, "tiny muted")
+                    button(
+                        "Salin",
+                        partial(self.copy_text, r["message"], f"Hasil {NAMES[key]}"),
+                        "file-text",
+                        "outline",
+                    )
+                ui.html(render_md(r["message"]), sanitize=False).classes("readable prose-md")
         if d.get("papers"):
             with box("panel rows"):
-                section("Paper terpilih")
+                with box("between wrap"):
+                    section("Paper terpilih")
+                    if row["execution"] == "live":
+
+                        def save_all(items=d["papers"]):
+                            added = 0
+                            for item in items:
+                                ref = item.get("doi") or item.get("url") or item["title"]
+                                if ref not in self.saved:
+                                    self.bookmarks.toggle(item)
+                                    added += 1
+                            self.refresh()
+                            ui.notify(f"{added} paper baru disimpan ke Pustaka.")
+                            self.render()
+
+                        button("Simpan semua", save_all, "bookmark", "link")
+                text(self.paper_stats(d["papers"]), "tiny muted")
                 for i, p in enumerate(d["papers"], 1):
                     with (
                         ui.element("button")
                         .classes("item")
-                        .on("click", partial(self.detail, p, row["execution"]))
+                        .on("click", partial(self.detail, p, row["execution"], i))
                     ):
                         icon("file-text", "bright")
                         with box("grow"):
                             text(f"[{i}] " + p["title"], "strong")
                             text(self.meta(p), "tiny muted")
                         icon("chevron-right", "small")
-        button(
-            "Unduh laporan Markdown", partial(self.export, row), "download", "outline"
+        with box("line wrap"):
+            button(
+                "Salin semua hasil",
+                partial(self.copy_text, markdown(row), "Laporan Markdown"),
+                "file-text",
+                "outline",
+            )
+            button(
+                "Unduh laporan Markdown",
+                partial(self.export, row),
+                "download",
+                "outline",
+            )
+            if d.get("papers"):
+                button(
+                    "Unduh BibTeX (.bib)",
+                    partial(self.export_bib, d["papers"], f"Risetra-{row['id']}.bib"),
+                    "download",
+                    "outline",
+                )
+                button(
+                    "Unduh Matriks CSV",
+                    partial(self.export_csv, d["papers"], f"Risetra-matriks-{row['id']}.csv"),
+                    "download",
+                    "outline",
+                )
+            if not self.active():
+                button(
+                    "Jalankan ulang",
+                    partial(self.rerun, row),
+                    "play",
+                    "outline",
+                )
+        if d.get("papers") and not self.active() and row["execution"] == "live":
+            with box("line wrap"):
+                for label, instr, target_mode in [
+                    (
+                        "Buat tabel perbandingan",
+                        "Buat tinjauan pustaka lengkap dengan tabel perbandingan metode, dataset, hasil, dan batasan dari sumber sebelumnya.",
+                        "review_writer",
+                    ),
+                    (
+                        "Cari ide judul tesis",
+                        "Dari sumber sebelumnya, rekomendasikan 3-5 judul tesis S2 beserta celah riset, novelty, metode, dan datasetnya.",
+                        "gap_finder",
+                    ),
+                    (
+                        "Ulangi Gap Finder",
+                        "Analisis celah riset mendalam dari sumber sebelumnya.",
+                        "gap_finder",
+                    ),
+                ]:
+                    button(
+                        label,
+                        partial(self.followup, instr, target_mode),
+                        "arrow-right",
+                        "link",
+                    )
+
+    def paper_stats(self, papers):
+        verified = sum(p.get("verification") == "metadata_match" for p in papers)
+        cited = sum(p.get("cited_by") is not None for p in papers)
+        full_pdf = sum(
+            any("hlm. " in e for e in (p.get("evidence") or ())) for p in papers
         )
+        retracted = sum(bool(p.get("retracted")) for p in papers)
+        parts = [
+            f"{len(papers)} paper",
+            f"{verified} terverifikasi",
+            f"{cited} punya sitasi",
+            f"{full_pdf} PDF penuh",
+        ]
+        if retracted:
+            parts.append(f"{retracted} peringatan retracted")
+        return " · ".join(parts)
+
+    def rerun(self, row):
+        self.prompt = row["instruction"]
+        self.execution = row["execution"]
+        self.mode = "full" if self.use_ai and row["execution"] == "live" else "auto"
+        self.follow = False
+        self.files = {}
+        self.submit()
+
+    def followup(self, instruction, target_mode):
+        self.prompt = instruction
+        self.execution = "live"
+        self.mode = target_mode
+        self.follow = True
+        self.files = {}
+        self.submit()
+
+    def export_bib(self, papers, filename="Risetra-library.bib"):
+        ui.download.content(bibtex(papers), filename, "application/x-bibtex")
+
+    def export_csv(self, papers, filename="Risetra-matriks.csv"):
+        ui.download.content(csv_matrix(papers), filename, "text/csv; charset=utf-8")
+
+    def copy_text(self, value, label):
+        ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(value)})")
+        ui.notify(f"{label} disalin.")
 
     def meta(self, p):
-        return " · ".join(
-            str(i) for i in [p["origin"], p["year"], VER[p["verification"]]] if i
-        )
+        ev = p.get("evidence") or ()
+        ev_label = "PDF penuh" if any("hlm. " in e for e in ev) else ("Abstrak" if ev else None)
+        parts = [p["origin"], p["year"], VER[p["verification"]], ev_label]
+        if p.get("venue"):
+            parts.append(p["venue"])
+        if p.get("cited_by") is not None:
+            parts.append(f"{p['cited_by']} sitasi")
+        if p.get("retracted"):
+            parts.append("Ditarik (retracted)")
+        return " · ".join(str(i) for i in parts if i)
 
-    def detail(self, p, mode="live"):
+    def detail(self, p, mode="live", index=1):
         with ui.dialog() as dlg, box("modal panel stack"):
             with box("between"):
                 text("Detail paper", "title")
                 button("", dlg.close, "x", "iconbtn", "Tutup")
             text(p["title"], "big")
-            text(self.meta(p), "bright")
+            text(self.meta(p), "danger" if p.get("retracted") else "bright")
+            if p.get("audit_note"):
+                text(p["audit_note"], "tiny muted")
             if p["authors"]:
                 text(", ".join(p["authors"]), "muted")
             if p["doi"]:
                 text("DOI " + p["doi"])
             if p["url"]:
                 ui.link("Buka sumber ↗", p["url"], new_tab=True).classes("bright")
+            with box("line wrap"):
+                button("Salin APA", partial(self.copy_text, apa(p), "Sitasi APA"), cls="outline")
+                button("Salin IEEE", partial(self.copy_text, ieee(p, index), "Sitasi IEEE"), cls="outline")
+                button("Unduh .bib", partial(self.export_bib, [p], "paper.bib"), "download", "outline")
             if mode == "live":
                 saved = (p["doi"] or p["url"] or p["title"]) in self.saved
 
@@ -798,7 +1029,8 @@ class Workspace:
                 text("Abstrak", "strong")
                 text(p["abstract"], "readable")
             if p["analysis"]:
-                text(p["analysis"], "readable")
+                text("Ringkasan AI", "strong")
+                ui.html(render_md(p["analysis"]), sanitize=False).classes("readable prose-md")
             for line in p["evidence"]:
                 text(line, "panel readable")
         dlg.open()
@@ -813,7 +1045,7 @@ class Workspace:
             with box("line wrap"):
                 with box("grow"):
                     field("2022–2026").bind_value(self, "year")
-                ui.select([3, 5, 8, 10], label="Jumlah").bind_value(
+                ui.select([3, 5, 8, 10, 15, 20], label="Jumlah").bind_value(
                     self, "limit"
                 ).props("outlined dense").style("max-width:94px")
                 button("Cari", partial(self.submit, True), "search", "primary")
@@ -831,21 +1063,36 @@ class Workspace:
             )
             papers = r.get("papers", [])
             if papers:
-                with box("line wrap section"):
-                    for src in ["Semua sumber", *sorted({p["origin"] for p in papers})]:
+                with box("between wrap section"):
+                    with box("line wrap"):
+                        for src in ["Semua sumber", *sorted({p["origin"] for p in papers})]:
 
-                        def match(value=src):
-                            self.source = value
+                            def match(value=src):
+                                self.source = value
+                                self.render()
+
+                            button(
+                                src,
+                                match,
+                                cls="primary" if self.source == src else "outline",
+                            )
+                    def resort(e):
+                        if e.value != self.sort:
+                            self.sort = e.value
                             self.render()
 
-                        button(
-                            src,
-                            match,
-                            cls="primary" if self.source == src else "outline",
-                        )
-            self.papers(
-                [p for p in papers if self.source in ("Semua sumber", p["origin"])]
-            )
+                    ui.select(
+                        ["Relevansi", "Sitasi terbanyak", "Terbaru"],
+                        label="Urutkan",
+                        value=self.sort,
+                        on_change=resort,
+                    ).props("outlined dense").style("max-width:170px")
+            filtered = [p for p in papers if self.source in ("Semua sumber", p["origin"])]
+            if self.sort == "Sitasi terbanyak":
+                filtered.sort(key=lambda p: p.get("cited_by") or 0, reverse=True)
+            elif self.sort == "Terbaru":
+                filtered.sort(key=lambda p: p.get("year") or 0, reverse=True)
+            self.papers(filtered)
         else:
             text(
                 "Hasil pencarian akan muncul di sini. Buka detail paper untuk menyimpannya.",
@@ -900,9 +1147,53 @@ class Workspace:
             text("Belum ada paper tersimpan di sesi ini.", "muted section")
         else:
             with box("between wrap section"):
-                text("Pilih hingga 10 paper untuk diperiksa dan dibandingkan.", "muted")
-                button("Analisis pilihan", self.compare, "network", "primary")
-        self.papers(self.saved.values())
+                text(self.paper_stats(list(self.saved.values())), "tiny muted")
+                with box("line wrap"):
+                    button(
+                        "Unduh semua .bib",
+                        partial(self.export_bib, list(self.saved.values())),
+                        "download",
+                        "outline",
+                    )
+                    button(
+                        "Unduh Matriks CSV",
+                        partial(self.export_csv, list(self.saved.values())),
+                        "download",
+                        "outline",
+                    )
+                    button("Analisis pilihan", self.compare, "network", "primary")
+            def on_lib_filter(e):
+                self.library_query = e.value or ""
+                draw_library()
+
+            field("Filter judul, penulis, atau venue…", self.library_query).on_value_change(
+                on_lib_filter
+            )
+            list_box = box("stack")
+
+            def draw_library():
+                list_box.clear()
+                lq = self.library_query.strip().lower()
+                items = [
+                    p
+                    for p in self.saved.values()
+                    if not lq
+                    or lq
+                    in (
+                        p.get("title", "")
+                        + " "
+                        + " ".join(p.get("authors") or [])
+                        + " "
+                        + p.get("venue", "")
+                    ).lower()
+                ]
+                with list_box:
+                    if items:
+                        self.papers(items)
+                    else:
+                        text("Tidak ada paper yang cocok dengan filter.", "muted")
+
+            draw_library()
 
     def compare(self):
         selected = [p for ref, p in self.saved.items() if ref in self.selected]
@@ -943,25 +1234,42 @@ class Workspace:
         self.execution = self.record()["execution"]
         self.go("orchestrator")
 
-    def history_rows(self, rows):
+    def history_rows(self, rows, allow_delete=False):
         with box("panel rows"):
             for r in rows:
-                with (
-                    ui.element("button")
-                    .classes("item")
-                    .on("click", partial(self.reopen, r["id"]))
-                ):
-                    with box("badge t2"):
-                        icon("file-text")
-                    with box("grow"):
-                        text(short(r["instruction"], 77), "strong")
-                        text(EXEC[r["execution"]], "tiny muted")
-                    text(
-                        STATUS.get(r["status"], r["status"]),
-                        "tag" + (" success" if r["status"] == "completed" else ""),
-                    )
-                    text(r["created"].strftime("%d/%m · %H:%M UTC"), "wide muted tiny")
-                    icon("chevron-right", "small")
+                with box("between line"):
+                    with (
+                        ui.element("button")
+                        .classes("item grow")
+                        .on("click", partial(self.reopen, r["id"]))
+                    ):
+                        with box("badge t2"):
+                            icon("file-text")
+                        with box("grow"):
+                            text(short(r["instruction"], 77), "strong")
+                            text(EXEC[r["execution"]], "tiny muted")
+                        st_cls = (
+                            "tag success"
+                            if r["status"] == "completed"
+                            else "tag danger"
+                            if r["status"] in ("failed", "cancelled", "interrupted")
+                            else "tag"
+                        )
+                        text(STATUS.get(r["status"], r["status"]), st_cls)
+                        text(r["created"].strftime("%d/%m · %H:%M UTC"), "wide muted tiny")
+                        icon("chevron-right", "small")
+                    if allow_delete and (not self.active() or str(self.active().id) != r["id"]):
+
+                        def delete_one(jid=r["id"]):
+                            self.jobs.history.delete(self.sid, jid)
+                            if self.current == jid:
+                                self.current = None
+                            if self.search_id == jid:
+                                self.search_id = None
+                            self.refresh()
+                            self.render()
+
+                        button("", delete_one, "trash-2", "iconbtn danger", "Hapus riwayat")
 
     def history(self):
         text("Riwayat riset", "title")
@@ -974,11 +1282,31 @@ class Workspace:
                     self.render()
 
                 button(name, choose, cls="primary" if self.filter == k else "outline")
-        rows = [r for r in self.rows if self.filter in ("Semua", r["execution"])]
-        if rows:
-            self.history_rows(rows)
-        else:
-            text("Belum ada riset pada kategori ini.", "panel muted")
+        def on_hist_filter(e):
+            self.history_query = e.value or ""
+            draw_history()
+
+        field("Cari instruksi di riwayat…", self.history_query).on_value_change(
+            on_hist_filter
+        )
+        list_box = box("stack")
+
+        def draw_history():
+            list_box.clear()
+            hq = self.history_query.strip().lower()
+            rows = [
+                r
+                for r in self.rows
+                if self.filter in ("Semua", r["execution"])
+                and (not hq or hq in r["instruction"].lower())
+            ]
+            with list_box:
+                if rows:
+                    self.history_rows(rows, allow_delete=True)
+                else:
+                    text("Belum ada riset pada kategori ini.", "panel muted")
+
+        draw_history()
 
     def monitor(self):
         with box("columns"):
@@ -1026,23 +1354,69 @@ class Workspace:
                             "outline",
                         )
                 with box("panel stack"):
-                    text("Gemini", "big")
+                    cfg = self.jobs.supervisor.settings
+                    endpoint = cfg.gemini_base_url or "Google Gemini native"
+                    text("Model AI", "big")
+                    fb = f" · Cadangan: {cfg.gemini_fallback_model}" if cfg.gemini_fallback_model else ""
                     text(
-                        "Jika aktif, instruksi dan cuplikan dapat dikirim ke Google. Hindari data sensitif. Kunci berlaku hingga halaman dimuat ulang.",
+                        f"Endpoint aktif: {endpoint} · Model: {cfg.gemini_model}{fb}",
+                        "tiny bright",
+                    )
+                    text(
+                        "Status API key .env: terisi"
+                        if cfg.gemini_api_key
+                        else "Status API key .env: kosong",
+                        "tiny muted",
+                    )
+                    text(
+                        "Jika aktif, instruksi dan cuplikan dikirim ke endpoint AI di atas. Hindari data sensitif. Kunci manual hanya disimpan di memori tab.",
                         "muted",
                     )
                     key = ui.input(
-                        placeholder="Gemini API key",
+                        placeholder="API key manual (opsional, menimpa .env)",
                         password=True,
                         password_toggle_button=True,
                     ).props("outlined autocomplete=off maxlength=256")
-                    ui.switch("Gunakan Gemini").bind_value(self, "use_ai")
+
+                    def save_toggle(e):
+                        ui.run_javascript(
+                            f"localStorage.risetraUseAI={'1' if e.value else '0'}"
+                        )
+
+                    ui.switch("Aktifkan AI").bind_value(self, "use_ai").on_value_change(
+                        save_toggle
+                    )
                     text(
                         "Kunci manual tersimpan di memori."
                         if self.key
-                        else "Tanpa kunci manual, sistem memeriksa .env saat Gemini aktif.",
+                        else "Tanpa kunci manual, sistem memakai GEMINI_API_KEY dari .env.",
                         "tiny muted",
                     )
+                    status_label = text(
+                        getattr(self, "conn_status", ""),
+                        "tiny success"
+                        if getattr(self, "conn_status", "").startswith("OK")
+                        else "tiny muted",
+                    )
+
+                    async def test_conn():
+                        status_label.set_text("Menguji koneksi…")
+                        effective = (
+                            cfg.model_copy(update={"gemini_api_key": SecretStr(self.key)})
+                            if self.key
+                            else cfg
+                        )
+
+                        def run_probe():
+                            with httpx.Client(timeout=10, follow_redirects=False) as client:
+                                return probe(client, "Gemini", effective)
+
+                        result = await asyncio.to_thread(run_probe)
+                        self.conn_status = f"{result} ({endpoint})"
+                        status_label.set_text(self.conn_status)
+                        status_label.classes(
+                            replace="tiny success" if result == "OK" else "tiny danger"
+                        )
 
                     def apply():
                         if not key.value.strip():
@@ -1050,18 +1424,75 @@ class Workspace:
                         self.key = key.value.strip()
                         self.use_ai = True
                         key.value = ""
-                        ui.notify("Kunci diterapkan. Koneksi belum diuji.")
+                        self.conn_status = "Kunci manual diterapkan. Klik Uji koneksi untuk mengecek."
+                        ui.run_javascript("localStorage.risetraUseAI='1'")
                         self.render()
 
                     def clear():
                         self.key = ""
                         self.use_ai = False
                         key.value = ""
+                        self.conn_status = ""
+                        ui.run_javascript("localStorage.risetraUseAI='0'")
                         self.render()
 
                     with box("line wrap"):
                         button("Terapkan kunci", apply, "key-round", "primary")
+                        button("Uji koneksi", test_conn, "shield-check", "outline")
                         button("Hapus kunci", clear, "x", "outline")
+            with box("panel stack"):
+                text("Proyek riset (tersimpan permanen)", "big")
+                text(
+                    "ID sesi sekarang disimpan di browser ini sehingga riwayat dan Pustaka tetap bisa diakses meski tab ditutup.",
+                    "muted",
+                )
+                new_proj = field("Nama proyek baru (mis. Tesis CV)")
+
+                def save_projects():
+                    ui.run_javascript(
+                        f"localStorage.risetraProjects={json.dumps(json.dumps(self.projects))};"
+                        f"localStorage.risetraSession={json.dumps(str(self.sid))};"
+                        f"sessionStorage.risetra={json.dumps(str(self.sid))};"
+                    )
+
+                def switch_project(pid):
+                    if self.active():
+                        return ui.notify("Hentikan tugas aktif sebelum ganti proyek.")
+                    self.sid = UUID(pid)
+                    self.bookmarks = Library(self.jobs.history.engine, self.sid)
+                    self.current = None
+                    self.search_id = None
+                    self.thread = []
+                    self.selected.clear()
+                    save_projects()
+                    self.refresh()
+                    if self.rows:
+                        self.current = self.rows[0]["id"]
+                        self.thread = [self.current]
+                    ui.notify("Berpindah ke proyek dipilih.")
+                    self.render()
+
+                def create_project():
+                    if self.active():
+                        return ui.notify("Hentikan tugas aktif sebelum membuat proyek baru.")
+                    title = (new_proj.value or "").strip()[:40]
+                    if not title:
+                        return ui.notify("Isi nama proyek dahulu.")
+                    pid = str(uuid4())
+                    self.projects.insert(0, {"id": pid, "name": title})
+                    new_proj.value = ""
+                    switch_project(pid)
+
+                button("Buat proyek baru", create_project, "plus", "outline")
+                for proj in self.projects[:10]:
+                    is_curr = proj["id"] == str(self.sid)
+                    with box("between line"):
+                        text(
+                            proj["name"] + (" (aktif)" if is_curr else ""),
+                            "strong bright" if is_curr else "muted",
+                        )
+                        if not is_curr:
+                            button("Buka", partial(switch_project, proj["id"]), cls="outline")
             with box("panel stack"):
                 text("Data sesi", "big")
                 text(
@@ -1091,7 +1522,7 @@ class Workspace:
                 self.key = ""
                 self.use_ai = False
                 dlg.close()
-                ui.run_javascript("location.reload()")
+                ui.run_javascript("localStorage.removeItem('risetraUseAI');location.reload()")
 
             with box("line"):
                 button("Batal", dlg.close, cls="outline")
@@ -1105,7 +1536,7 @@ def install(app):
     @ui.page("/")
     def home():
         ui.add_head_html(
-            '<link rel="stylesheet" href="/risetra-assets/style.css"><script defer src="/risetra-assets/orb.js"></script>'
+            '<link rel="stylesheet" href="/risetra-assets/style.css?v=2"><script defer src="/risetra-assets/orb.js"></script>'
         )
         ui.colors(primary="#7651ec")
         workspace = Workspace(app.state.jobs)
