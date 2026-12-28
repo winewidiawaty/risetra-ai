@@ -1,4 +1,4 @@
-# Risetra AI - Projek Rama dan Wine
+# Risetra AI - Projek Orchestra Agentic AI by Rama dan Wine
 
 1. Dashboard menampilkan mode gelap secara bawaan. Gunakan ikon matahari atau bulan di kanan atas untuk mengganti tema. Tema dan nama tampilan disimpan di localStorage browser.
 2. Untuk demo tanpa kunci di sesi kosong, klik **Lihat simulasi** lalu **Kirim**. Jika sudah ada riwayat, klik **Riset langsung**, pilih **Simulasi** lalu pilih **Riset lengkap** dari pilihan mode. Simulasi menggunakan data contoh. Pilih Riset langsung untuk kembali memakai sumber nyata.
